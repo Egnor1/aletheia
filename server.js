@@ -2282,6 +2282,329 @@ function formatSleepBlock() {
   return `[睡眠]\n${head}\n${detail}\n合计：${fmtMinutes(latest.totalMinutes)}${avgLine}\n[睡眠结束]\n\n`;
 }
 
+// ===== 月经记录 / 生病与用药（手动录入，和「手动睡眠记录」同级的数据源）=====
+// 存储：health/period-YYYY-MM.jsonl、health/meds-YYYY-MM.jsonl —— 按月分文件、追加写
+// （和 audit 同一套思路：某个月只读一个文件，删除走「整月读-过滤-tmp→rename」原子重写）
+// 日期/月份切分统一 UTC+8，和健康、记账的显示口径一致
+const HEALTH_TZ_MS = 8 * 3600 * 1000;
+function healthDayKey(ts) {
+  const d = new Date(ts + HEALTH_TZ_MS);
+  return `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}-${String(d.getUTCDate()).padStart(2, '0')}`;
+}
+function healthMonthKey(ts) {
+  const d = new Date(ts + HEALTH_TZ_MS);
+  return `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}`;
+}
+
+const HEALTH_STORE_MAX_FUTURE_MS = 2 * 86400000;   // 允许记「未来 2 天内」（手误/时区容差）
+
+function healthStoreFile(prefix, monthKey) {
+  return path.join(HEALTH_DIR, `${prefix}-${monthKey}.jsonl`);
+}
+
+function readHealthMonth(prefix, monthKey) {
+  const file = healthStoreFile(prefix, monthKey);
+  if (!fs.existsSync(file)) return [];
+  try {
+    return fs.readFileSync(file, 'utf8').split('\n').filter(Boolean)
+      .map(l => { try { return JSON.parse(l); } catch { return null; } })
+      .filter(r => r && typeof r.id === 'string' && Number.isFinite(r.ts));
+  } catch (e) {
+    console.warn(`[${prefix}] 读取 ${monthKey} 失败:`, e.message);
+    return [];
+  }
+}
+
+// 整月重写（删除/更新用）：tmp + atomic rename，断电不会留半截文件
+function writeHealthMonth(prefix, monthKey, rows) {
+  const file = healthStoreFile(prefix, monthKey);
+  if (!rows.length) {
+    try { if (fs.existsSync(file)) fs.unlinkSync(file); } catch {}
+    return true;
+  }
+  fs.mkdirSync(HEALTH_DIR, { recursive: true });   // 目录被误删也能自愈
+  const tmp = `${file}.tmp.${process.pid}.${Date.now()}`;
+  fs.writeFileSync(tmp, rows.map(r => JSON.stringify(r)).join('\n') + '\n', 'utf8');
+  fs.renameSync(tmp, file);
+  return true;
+}
+
+function appendHealthMonth(prefix, monthKey, rec) {
+  fs.mkdirSync(HEALTH_DIR, { recursive: true });
+  fs.appendFileSync(healthStoreFile(prefix, monthKey), JSON.stringify(rec) + '\n', 'utf8');
+}
+
+// 启动时把磁盘上的记录读进内存（只保留最近 keepDays 天）
+function loadHealthStore(prefix, keepDays) {
+  const cutoff = Date.now() - keepDays * 86400000;
+  const out = [];
+  try {
+    if (!fs.existsSync(HEALTH_DIR)) return out;
+    const re = new RegExp(`^${prefix}-\\d{4}-\\d{2}\\.jsonl$`);
+    for (const f of fs.readdirSync(HEALTH_DIR).filter(f => re.test(f)).sort()) {
+      const lines = fs.readFileSync(path.join(HEALTH_DIR, f), 'utf8').split('\n').filter(Boolean);
+      for (const line of lines) {
+        try {
+          const d = JSON.parse(line);
+          if (d && typeof d.id === 'string' && Number.isFinite(d.ts) && d.ts >= cutoff) out.push(d);
+        } catch {}
+      }
+    }
+  } catch (e) {
+    console.error(`[${prefix}] load error:`, e.message);
+  }
+  out.sort((a, b) => a.ts - b.ts);
+  if (out.length > 0) console.log(`[${prefix}] loaded ${out.length} entries from disk`);
+  return out;
+}
+
+// 按 id 删除：缓存摘掉 + 命中月份整月重写。返回 { removed, cache }
+function deleteHealthEntries(prefix, cache, ids) {
+  const want = new Set((ids || []).map(v => String(v || '')).filter(Boolean));
+  if (want.size === 0) return { removed: [], cache };
+  const removed = [], keep = [];
+  for (const e of cache) (want.has(e.id) ? removed : keep).push(e);
+  if (removed.length === 0) return { removed: [], cache };
+
+  const byMonth = new Map();
+  for (const e of removed) {
+    const mk = healthMonthKey(e.ts);
+    if (!byMonth.has(mk)) byMonth.set(mk, new Set());
+    byMonth.get(mk).add(e.id);
+  }
+  for (const [mk, idSet] of byMonth) {
+    try {
+      writeHealthMonth(prefix, mk, readHealthMonth(prefix, mk).filter(r => !idSet.has(r.id)));
+    } catch (e) {
+      console.error(`[${prefix}] 删除后重写 ${mk} 失败:`, e.message);
+    }
+  }
+  return { removed, cache: keep };
+}
+
+function newHealthId(prefix, ts) {
+  return `${prefix}_${ts.toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+}
+
+// --- 月经记录：一条 = 某天的「流量 + 痛经」---
+const PERIOD_FLOWS = [
+  { key: 'spotting', label: '点滴' },
+  { key: 'light', label: '少量' },
+  { key: 'medium', label: '中量' },
+  { key: 'heavy', label: '大量' },
+];
+const PERIOD_CRAMPS = [
+  { key: 'none', label: '无' },
+  { key: 'mild', label: '轻微' },
+  { key: 'moderate', label: '中等' },
+  { key: 'severe', label: '严重' },
+];
+const PERIOD_FLOW_KEYS = PERIOD_FLOWS.map(x => x.key);
+const PERIOD_CRAMP_KEYS = PERIOD_CRAMPS.map(x => x.key);
+const PERIOD_FLOW_LABEL = Object.fromEntries(PERIOD_FLOWS.map(x => [x.key, x.label]));
+const PERIOD_CRAMP_LABEL = Object.fromEntries(PERIOD_CRAMPS.map(x => [x.key, x.label]));
+const PERIOD_KEEP_DAYS = 400;
+// 相邻两条记录间隔 <10 天 → 认为属于同一次经期（用来算周期，避免「经期第 2 天」被当成新周期）
+const PERIOD_GROUP_GAP_MS = 10 * 86400000;
+
+let periodCache = loadHealthStore('period', PERIOD_KEEP_DAYS);   // 按 ts 升序
+
+function periodAppend(payload) {
+  const now = Date.now();
+  const ts = Number(payload && payload.ts);
+  if (!Number.isFinite(ts)) return null;
+  if (ts < now - PERIOD_KEEP_DAYS * 86400000) return null;        // 太老，拒收且不落盘
+  if (ts > now + HEALTH_STORE_MAX_FUTURE_MS) return null;
+  const flow = PERIOD_FLOW_KEYS.includes(payload.flow) ? payload.flow : null;
+  if (!flow) return null;
+  const cramps = PERIOD_CRAMP_KEYS.includes(payload.cramps) ? payload.cramps : null;
+  if (!cramps) return null;
+
+  const entry = { id: newHealthId('p', ts), ts, flow, cramps, _recorded_ts: now };
+  const note = String(payload.note || '').trim().slice(0, 100);
+  if (note) entry.note = note;
+  periodCache.push(entry);
+  periodCache.sort((a, b) => a.ts - b.ts);
+  try {
+    appendHealthMonth('period', healthMonthKey(ts), entry);
+  } catch (e) {
+    console.error('[period] write error:', e.message);
+  }
+  return entry;
+}
+
+// 按「间隔 <10 天」聚成一次次经期 → [{ start, end, days:[entry] }]
+function periodGroups(entries = periodCache) {
+  const groups = [];
+  for (const e of entries) {
+    const last = groups[groups.length - 1];
+    if (last && e.ts - last.end < PERIOD_GROUP_GAP_MS) {
+      last.end = e.ts;
+      last.days.push(e);
+    } else {
+      groups.push({ start: e.ts, end: e.ts, days: [e] });
+    }
+  }
+  return groups;
+}
+
+function periodSummary() {
+  const now = Date.now();
+  const groups = periodGroups();
+  const latest = periodCache.length ? periodCache[periodCache.length - 1] : null;
+  const g = groups.length ? groups[groups.length - 1] : null;
+  // 周期 = 相邻两次经期起点的间隔
+  const starts = groups.map(x => x.start);
+  const cycles = [];
+  for (let i = 1; i < starts.length; i++) cycles.push(Math.round((starts[i] - starts[i - 1]) / 86400000));
+  const recentCycles = cycles.slice(-6);
+  return {
+    latest,
+    // 最近一次经期在 10 天内 → 认为还在进行中
+    ongoing: g && (now - g.end < PERIOD_GROUP_GAP_MS)
+      ? { start: g.start, end: g.end, days: g.days.length, day_index: Math.floor((now - g.start) / 86400000) + 1 }
+      : null,
+    since_last_days: latest ? Math.floor((now - latest.ts) / 86400000) : null,
+    cycle_days: cycles.length ? cycles[cycles.length - 1] : null,
+    avg_cycle_days: recentCycles.length ? Math.round(recentCycles.reduce((a, b) => a + b, 0) / recentCycles.length) : null,
+    avg_cycle_samples: recentCycles.length,
+    recent: periodCache.slice(-10).reverse(),
+    count: periodCache.length,
+    // 选项表跟着服务端白名单走，前端不用再维护一份
+    flows: PERIOD_FLOWS,
+    cramps_options: PERIOD_CRAMPS,
+  };
+}
+
+// --- 生病与用药：kind='illness'（症状 + 进行中/已康复）/ kind='med'（药名 + 剂量 + 服用时间）---
+const MEDS_KEEP_DAYS = 400;
+let medsCache = loadHealthStore('meds', MEDS_KEEP_DAYS);   // 按 ts 升序
+
+function medsAppend(payload) {
+  const now = Date.now();
+  const kind = (payload && payload.kind === 'illness') ? 'illness' : 'med';
+  const ts = Number.isFinite(Number(payload && payload.ts)) ? Number(payload.ts) : now;
+  if (ts < now - MEDS_KEEP_DAYS * 86400000) return null;
+  if (ts > now + HEALTH_STORE_MAX_FUTURE_MS) return null;
+  const title = String((payload && (payload.title || payload.name)) || '').trim().slice(0, 60);
+  if (!title) return null;
+
+  const entry = { id: newHealthId(kind === 'illness' ? 'i' : 'm', ts), kind, ts, title, _recorded_ts: now };
+  if (kind === 'med') {
+    const dose = String(payload.dose || '').trim().slice(0, 40);
+    if (dose) entry.dose = dose;
+  } else {
+    entry.status = 'active';
+    const note = String(payload.note || '').trim().slice(0, 100);
+    if (note) entry.note = note;
+  }
+  medsCache.push(entry);
+  medsCache.sort((a, b) => a.ts - b.ts);
+  try {
+    appendHealthMonth('meds', healthMonthKey(ts), entry);
+  } catch (e) {
+    console.error('[meds] write error:', e.message);
+  }
+  return entry;
+}
+
+// 标记某条生病记录「已康复」
+function recoverIllness(id) {
+  const e = medsCache.find(x => x.id === id && x.kind === 'illness');
+  if (!e) return null;
+  const now = Date.now();
+  e.status = 'recovered';
+  e.end = now;
+  try {
+    const mk = healthMonthKey(e.ts);
+    writeHealthMonth('meds', mk, readHealthMonth('meds', mk)
+      .map(r => (r.id === id ? { ...r, status: 'recovered', end: now } : r)));
+  } catch (err) {
+    console.error('[meds] 康复状态落盘失败:', err.message);
+  }
+  return e;
+}
+
+function medsSummary() {
+  const now = Date.now();
+  const todayKey = healthDayKey(now);
+  const illnesses = medsCache.filter(e => e.kind === 'illness');
+  const meds = medsCache.filter(e => e.kind === 'med');
+
+  const active = illnesses
+    .filter(e => e.status !== 'recovered')
+    .map(e => ({ ...e, days: Math.floor((now - e.ts) / 86400000) + 1 }))
+    .reverse();                                    // 最近开始的在前
+  const todayMeds = meds.filter(e => healthDayKey(e.ts) === todayKey);
+
+  // 常用药（近 30 天出现最多的药名）→ 前端做成一键打卡
+  const since = now - 30 * 86400000;
+  const freq = new Map();
+  for (const e of meds) {
+    if (e.ts < since) continue;
+    const cur = freq.get(e.title) || { title: e.title, dose: '', count: 0 };
+    cur.count++;
+    if (e.dose) cur.dose = e.dose;
+    freq.set(e.title, cur);
+  }
+
+  return {
+    active_illnesses: active,
+    today_meds: { date: todayKey, count: todayMeds.length, items: todayMeds.slice().reverse() },
+    recent_meds: meds.slice(-12).reverse(),
+    recent_illnesses: illnesses.slice(-8).reverse(),
+    frequent: [...freq.values()].sort((a, b) => b.count - a.count).slice(0, 4),
+    count: medsCache.length,
+  };
+}
+
+function formatPeriodBlock() {
+  if (periodCache.length === 0) return '';
+  const s = periodSummary();
+  if (!s.latest) return '';
+  if (Date.now() - s.latest.ts > 90 * 86400000) return '';   // 90 天没新记录就不注入
+  const lines = ['[月经]'];
+  if (s.ongoing) {
+    lines.push(`经期进行中：${healthDayKey(s.ongoing.start)} 开始，第 ${s.ongoing.day_index} 天（已记 ${s.ongoing.days} 天）`);
+  } else if (s.since_last_days != null) {
+    lines.push(`距上次记录：${s.since_last_days} 天`);
+  }
+  if (s.cycle_days) lines.push(`上次周期：${s.cycle_days} 天`);
+  if (s.avg_cycle_days) lines.push(`平均周期：${s.avg_cycle_days} 天（近 ${s.avg_cycle_samples} 次）`);
+  lines.push('最近记录：' + periodCache.slice(-3).reverse()
+    .map(e => `${healthDayKey(e.ts)} 流量${PERIOD_FLOW_LABEL[e.flow]} / 痛经${PERIOD_CRAMP_LABEL[e.cramps]}`)
+    .join('；'));
+  lines.push('[月经结束]');
+  return lines.join('\n');
+}
+
+function formatMedsBlock() {
+  if (medsCache.length === 0) return '';
+  const newest = medsCache[medsCache.length - 1];
+  if (Date.now() - newest.ts > 30 * 86400000) return '';     // 30 天没新记录就不注入
+  const s = medsSummary();
+  const lines = ['[生病与用药]'];
+  if (s.active_illnesses.length > 0) {
+    for (const il of s.active_illnesses.slice(0, 3)) {
+      lines.push(`正在生病：${il.title}（${healthDayKey(il.ts)} 起，第 ${il.days} 天）${il.note ? `，${il.note}` : ''}`);
+    }
+  } else {
+    lines.push('当前没有进行中的生病记录');
+  }
+  if (s.today_meds.count > 0) {
+    lines.push(`今日用药 ${s.today_meds.count} 次：` + s.today_meds.items
+      .map(e => `${fmtSleepClock(e.ts)} ${e.title}${e.dose ? ` ${e.dose}` : ''}`).join('；'));
+  } else {
+    lines.push('今日还没有用药打卡');
+  }
+  const recovered = s.recent_illnesses.filter(e => e.status === 'recovered').slice(0, 3);
+  if (recovered.length > 0) {
+    lines.push('最近康复：' + recovered.map(e => `${healthDayKey(e.ts)} ${e.title}`).join('；'));
+  }
+  lines.push('[生病与用药结束]');
+  return lines.join('\n');
+}
+
 // 包名 → 友好名称
 const PKG_NAMES = {
   'com.tencent.mm': '微信',
@@ -2666,6 +2989,12 @@ function formatHealthBlock() {
   const sleepBlock = formatSleepBlock();
   if (sleepBlock) blocks.push(sleepBlock.trim());
 
+  const periodBlock = formatPeriodBlock();
+  if (periodBlock) blocks.push(periodBlock.trim());
+
+  const medsBlock = formatMedsBlock();
+  if (medsBlock) blocks.push(medsBlock.trim());
+
   const weightBlock = formatWeightBlock();
   if (weightBlock) blocks.push(weightBlock.trim());
 
@@ -2814,7 +3143,8 @@ function auditBuildRecord(body) {
   if (Number.isInteger(b.amount_cents)) cents = b.amount_cents;
   else if (b.amount !== undefined && b.amount !== null && b.amount !== '') cents = parseAmountToCents(b.amount);
   if (cents === null) return { error: '金额格式不正确（最多两位小数）' };
-  if (cents <= 0) return { error: '金额必须大于 0' };
+  // 允许 0 元：这类记录只进流水与 Daemon 反馈，不参与任何统计（见 auditAggregate 的 >0 过滤）
+  if (cents < 0) return { error: '金额不能为负数' };
   if (cents > AUDIT_MAX_CENTS) return { error: '单笔金额超过上限（100 万元）' };
 
   let ts = Date.now();
@@ -2865,7 +3195,8 @@ function auditCollect(fromMs, toMs) {
 // 分类聚合 + 合计（分）；type 默认 'expense'，所以现有「支出」口径不受影响
 function auditAggregate(rows, type = 'expense') {
   const byCat = new Map();
-  const picked = rows.filter(r => auditTypeOf(r) === type);
+  // 0 元记录不算统计：它只在流水列表和 Daemon 反馈里出现
+  const picked = rows.filter(r => auditTypeOf(r) === type && r.amount_cents > 0);
   let total = 0;
   for (const r of picked) {
     total += r.amount_cents;
@@ -2931,12 +3262,12 @@ function buildAuditContext() {
     empty: weekRows.length === 0,
     today: {
       date: auditDayKeyOf(now),
-      total_cents: todayTotal, total: centsToYuan(todayTotal), count: todayRows.filter(r => auditTypeOf(r) === 'expense').length,
+      total_cents: todayTotal, total: centsToYuan(todayTotal), count: todayRows.filter(r => auditTypeOf(r) === 'expense' && r.amount_cents > 0).length,
       income_cents: todayIn, income: centsToYuan(todayIn),
     },
     week: {
       from: auditDayKeyOf(weekStart), to: auditDayKeyOf(now),
-      total_cents: weekTotal, total: centsToYuan(weekTotal), count: weekRows.filter(r => auditTypeOf(r) === 'expense').length,
+      total_cents: weekTotal, total: centsToYuan(weekTotal), count: weekRows.filter(r => auditTypeOf(r) === 'expense' && r.amount_cents > 0).length,
       income_cents: weekIn, income: centsToYuan(weekIn),
     },
   };
@@ -3519,7 +3850,7 @@ function handleRequest(req, res) {
     }
     // sleep 已按「醒来日期」聚合（一天多段合并），前端/模型都按天用
     const sleepDays = groupSleepByDay().slice(-14);
-    reply(res, 200, { ok: true, realtime: rt, daily, cache_count: realtimeCache.length, last_push: lastPush, screen_time: screenTimeCache, weight: weightCache.slice(-30), sleep: sleepDays, sleep_stats: sleepStats(sleepDays), phone: phoneStatusSummary(), presence: presenceSummary(), activity: activitySummary() });
+    reply(res, 200, { ok: true, realtime: rt, daily, cache_count: realtimeCache.length, last_push: lastPush, screen_time: screenTimeCache, weight: weightCache.slice(-30), sleep: sleepDays, sleep_stats: sleepStats(sleepDays), period: periodSummary(), meds: medsSummary(), phone: phoneStatusSummary(), presence: presenceSummary(), activity: activitySummary() });
     return;
   }
 
@@ -3712,6 +4043,104 @@ function handleRequest(req, res) {
 
   if (req.method === 'GET' && req.url === '/api/sleep') {
     reply(res, 200, { ok: true, recent: sleepCache.slice(-30), count: sleepCache.length });
+    return;
+  }
+
+  // --- 月经记录（时间 / 流量 / 痛经）---
+  if (req.method === 'POST' && req.url === '/api/period') {
+    let body = '';
+    req.on('data', chunk => { body += chunk; });
+    req.on('end', () => {
+      let parsed;
+      try { parsed = JSON.parse(body || '{}'); } catch { return reply(res, 400, { error: 'Invalid JSON' }); }
+      if (!Number.isFinite(Number(parsed.ts))) return reply(res, 400, { error: 'ts required（epoch 毫秒）' });
+      if (!PERIOD_FLOW_KEYS.includes(parsed.flow)) return reply(res, 400, { error: `flow 必须是 ${PERIOD_FLOW_KEYS.join(' / ')}` });
+      if (!PERIOD_CRAMP_KEYS.includes(parsed.cramps)) return reply(res, 400, { error: `cramps 必须是 ${PERIOD_CRAMP_KEYS.join(' / ')}` });
+      const entry = periodAppend(parsed);
+      if (!entry) return reply(res, 400, { error: '记录时间不在允许范围（只保留最近 400 天）' });
+      console.log(`[period] recorded ${healthDayKey(entry.ts)} flow=${entry.flow} cramps=${entry.cramps}`);
+      reply(res, 200, { ok: true, entry, count: periodCache.length });
+    });
+    return;
+  }
+
+  // 删除月经记录：body { items: [{id}] } 或 { id }
+  if (req.method === 'POST' && req.url === '/api/period/delete') {
+    let body = '';
+    req.on('data', chunk => { body += chunk; });
+    req.on('end', () => {
+      let parsed;
+      try { parsed = JSON.parse(body || '{}'); } catch { return reply(res, 400, { error: 'Invalid JSON' }); }
+      const ids = Array.isArray(parsed.items)
+        ? parsed.items.map(it => (typeof it === 'string' ? it : it && it.id))
+        : (parsed.id ? [parsed.id] : []);
+      if (ids.filter(Boolean).length === 0) return reply(res, 400, { error: 'items required' });
+      const r = deleteHealthEntries('period', periodCache, ids);
+      if (r.removed.length === 0) return reply(res, 404, { error: '没有找到匹配的月经记录' });
+      periodCache = r.cache;
+      console.log(`[period] 删除 ${r.removed.length} 条`);
+      reply(res, 200, { ok: true, removed: r.removed, count: periodCache.length });
+    });
+    return;
+  }
+
+  if (req.method === 'GET' && req.url === '/api/period') {
+    reply(res, 200, { ok: true, ...periodSummary() });
+    return;
+  }
+
+  // --- 生病与用药打卡 ---
+  if (req.method === 'POST' && req.url === '/api/meds') {
+    let body = '';
+    req.on('data', chunk => { body += chunk; });
+    req.on('end', () => {
+      let parsed;
+      try { parsed = JSON.parse(body || '{}'); } catch { return reply(res, 400, { error: 'Invalid JSON' }); }
+      const entry = medsAppend(parsed);
+      if (!entry) return reply(res, 400, { error: '需要 title（药名 / 症状），且时间在最近 400 天内' });
+      console.log(`[meds] recorded ${entry.kind} "${entry.title}"${entry.dose ? ` ${entry.dose}` : ''} @ ${healthDayKey(entry.ts)}`);
+      reply(res, 200, { ok: true, entry, count: medsCache.length });
+    });
+    return;
+  }
+
+  // 删除生病 / 用药记录：body { items: [{id}] } 或 { id }
+  if (req.method === 'POST' && req.url === '/api/meds/delete') {
+    let body = '';
+    req.on('data', chunk => { body += chunk; });
+    req.on('end', () => {
+      let parsed;
+      try { parsed = JSON.parse(body || '{}'); } catch { return reply(res, 400, { error: 'Invalid JSON' }); }
+      const ids = Array.isArray(parsed.items)
+        ? parsed.items.map(it => (typeof it === 'string' ? it : it && it.id))
+        : (parsed.id ? [parsed.id] : []);
+      if (ids.filter(Boolean).length === 0) return reply(res, 400, { error: 'items required' });
+      const r = deleteHealthEntries('meds', medsCache, ids);
+      if (r.removed.length === 0) return reply(res, 404, { error: '没有找到匹配的记录' });
+      medsCache = r.cache;
+      console.log(`[meds] 删除 ${r.removed.length} 条`);
+      reply(res, 200, { ok: true, removed: r.removed, count: medsCache.length });
+    });
+    return;
+  }
+
+  // 标记生病「已康复」
+  if (req.method === 'POST' && req.url === '/api/meds/recover') {
+    let body = '';
+    req.on('data', chunk => { body += chunk; });
+    req.on('end', () => {
+      let parsed;
+      try { parsed = JSON.parse(body || '{}'); } catch { return reply(res, 400, { error: 'Invalid JSON' }); }
+      const entry = recoverIllness(parsed.id);
+      if (!entry) return reply(res, 404, { error: '没有找到这条生病记录' });
+      console.log(`[meds] 康复 "${entry.title}"`);
+      reply(res, 200, { ok: true, entry });
+    });
+    return;
+  }
+
+  if (req.method === 'GET' && req.url === '/api/meds') {
+    reply(res, 200, { ok: true, ...medsSummary() });
     return;
   }
 
@@ -5001,17 +5430,15 @@ function handleRequest(req, res) {
     if (generationConfig) {
       if (generationConfig.thinkingConfig) {
         if (model && /gemini-2\.5/.test(model)) {
-          const levelToBudget = { LOW: 1024, MEDIUM: 8192, HIGH: 24576 };
+          const levelToBudget = { LOW: 1024, MEDIUM: 8192, HIGH: 24576, NONE: 0 };
           const level = generationConfig.thinkingConfig.thinkingLevel;
-          const budget = levelToBudget[level] || -1;
-          generationConfig.thinkingConfig = { thinkingBudget: budget, includeThoughts: true };
+          const budget = levelToBudget[level] ?? -1;
+          generationConfig.thinkingConfig = { thinkingBudget: budget, includeThoughts: budget > 0 };
         } else if (model && /gemini-[3-9]/.test(model)) {
+          // None 映射 low（none 会 400），始终 includeThoughts：模型默认仍会思考并计费
           const level = (generationConfig.thinkingConfig.thinkingLevel || '').toLowerCase();
-          if (level && level !== 'none') {
-            generationConfig.thinkingConfig = { thinkingLevel: level, includeThoughts: true };
-          } else {
-            delete generationConfig.thinkingConfig;
-          }
+          const mapped = (!level || level === 'none') ? 'low' : level;
+          generationConfig.thinkingConfig = { thinkingLevel: mapped, includeThoughts: true };
         } else {
           delete generationConfig.thinkingConfig;
         }
@@ -5931,7 +6358,7 @@ async function proactiveGenerate(body = {}) {
 
   const contents = [...tail, { role: 'user', parts: [{ text: '[系统] 现在没有人对你说话。这是你自己想开口的时刻——直接说你想说的。' }] }];
 
-  let text = '', usage = null;
+  let text = '', usage = null, thought = '';
   const t0 = Date.now();
   try {
     if (isDeepSeekModel(model)) {
@@ -5946,6 +6373,15 @@ async function proactiveGenerate(body = {}) {
       const mm = /^gemini-(\d+)(?:\.(\d+))?/.exec(model);
       const samplingOk = !mm || (Number(mm[1]) < 4 && !(Number(mm[1]) === 3 && Number(mm[2] || 0) >= 6));
       if (samplingOk) gcfg.temperature = body.temperature ?? 1.0;
+      // 主动消息也要按聊天那套给 thinkingConfig：不传的话模型默认仍会思考并计费、
+      // 却不回传思考内容（前端只看到「思考 N tokens」没有内容）。默认 low，且始终 includeThoughts。
+      const wantLevel = String(body.thinking_level || 'low').toLowerCase();
+      if (/gemini-2\.5/.test(model)) {
+        const budget = { low: 1024, medium: 8192, high: 24576, none: 0 }[wantLevel] ?? 1024;
+        gcfg.thinkingConfig = { thinkingBudget: budget, includeThoughts: budget > 0 };
+      } else if (/gemini-[3-9]/.test(model)) {
+        gcfg.thinkingConfig = { thinkingLevel: (wantLevel === 'none' || !wantLevel) ? 'low' : wantLevel, includeThoughts: true };
+      }
       const reqBody = {
         contents,
         systemInstruction: { parts: [{ text: finalSysText }] },
@@ -5955,8 +6391,15 @@ async function proactiveGenerate(body = {}) {
       const { status, data } = await callGemini(path0, reqBody);
       const parts = (data && data.candidates && data.candidates[0] && data.candidates[0].content && data.candidates[0].content.parts) || [];
       text = parts.filter(p => !p.thought).map(p => p.text).filter(Boolean).join('');
+      thought = parts.filter(p => p.thought).map(p => p.text || '').filter(Boolean).join('');
       if (data && data.usageMetadata) {
-        usage = { promptTokenCount: data.usageMetadata.promptTokenCount, candidatesTokenCount: data.usageMetadata.candidatesTokenCount, totalTokenCount: data.usageMetadata.totalTokenCount };
+        usage = {
+          promptTokenCount: data.usageMetadata.promptTokenCount,
+          candidatesTokenCount: data.usageMetadata.candidatesTokenCount,
+          totalTokenCount: data.usageMetadata.totalTokenCount,
+          thoughtsTokenCount: data.usageMetadata.thoughtsTokenCount,
+          cachedContentTokenCount: data.usageMetadata.cachedContentTokenCount,
+        };
       }
       if (status !== 200) return { ok: false, error: `gemini ${status}: ${JSON.stringify(data).slice(0, 200)}` };
     }
@@ -5971,8 +6414,8 @@ async function proactiveGenerate(body = {}) {
     in: usage?.promptTokenCount || 0, out: usage?.candidatesTokenCount || 0,
     think: usage?.thoughtsTokenCount || 0, cached: usage?.cachedContentTokenCount || 0, search: 0,
   });
-  if (!text) return { ok: false, error: 'empty generation', usage };
-  return { ok: true, text, model, convId, usage, fallback };
+  if (!text) return { ok: false, error: 'empty generation', usage, thought };
+  return { ok: true, text, model, convId, usage, thought, fallback };
 }
 
 // ===== 投递：写进对话 + 进通知队列 =====
@@ -5994,9 +6437,13 @@ async function proactiveDeliver(body = {}) {
     promptTokenCount: u.promptTokenCount || 0,
     candidatesTokenCount: u.candidatesTokenCount || 0,
     totalTokenCount: u.totalTokenCount || ((u.promptTokenCount || 0) + (u.candidatesTokenCount || 0)),
+    ...(u.thoughtsTokenCount ? { thoughtsTokenCount: u.thoughtsTokenCount } : {}),
+    ...(u.cachedContentTokenCount ? { cachedContentTokenCount: u.cachedContentTokenCount } : {}),
   } : null;
+  const thought = String(body.thought || meta.thought || '').trim();
   const msg = {
     role: 'model', text,
+    ...(thought ? { thought } : {}),
     time: new Date().toLocaleTimeString('zh-CN', { timeZone: 'Asia/Shanghai', hour: '2-digit', minute: '2-digit', hour12: false }),
     model: body.model || meta.model || '',
     source: 'proactive', proactive: true,
@@ -6267,31 +6714,28 @@ async function handleAuditRoutes(req, res) {
     const agg = auditAggregate(rows);              // 支出（图表/卡片口径，保持不变）
     const incAgg = auditAggregate(rows, 'income'); // 入账
 
-    // 每日聚合（按 UTC+8 切日）—— 柱状图用；只算支出，入账不混进「支出趋势」
-    const dayMap = new Map();
-    for (const r of rows) {
-      if (auditTypeOf(r) === 'income') continue;
-      const dk = auditDayKeyOf(r.timestamp);
-      const cur = dayMap.get(dk) || { date: dk, total_cents: 0, count: 0 };
-      cur.total_cents += r.amount_cents;
-      cur.count += 1;
-      dayMap.set(dk, cur);
-    }
-    const daily = [...dayMap.values()].sort((a, b) => a.date.localeCompare(b.date))
-      .map(d => ({ date: d.date, total_cents: d.total_cents, total: centsToYuan(d.total_cents), count: d.count }));
-
-    // 每月聚合 —— 「全部月份」视图的柱状图用
-    const monthMap = new Map();
-    for (const r of rows) {
-      if (auditTypeOf(r) === 'income') continue;
-      const mk = auditMonthKeyOf(r.timestamp);
-      const cur = monthMap.get(mk) || { month: mk, total_cents: 0, count: 0 };
-      cur.total_cents += r.amount_cents;
-      cur.count += 1;
-      monthMap.set(mk, cur);
-    }
-    const monthly = [...monthMap.values()].sort((a, b) => a.month.localeCompare(b.month))
-      .map(m => ({ month: m.month, total_cents: m.total_cents, total: centsToYuan(m.total_cents), count: m.count }));
+    // 按天 / 按月的「支出」与「入账」两套聚合（柱状图要画双色柱）；0 元记录一律不参与
+    const bucket = (keyOf, label) => {
+      const map = new Map();
+      for (const r of rows) {
+        if (r.amount_cents <= 0) continue;
+        const k = keyOf(r);
+        const cur = map.get(k) || { key: k, expense_cents: 0, expense_count: 0, income_cents: 0, income_count: 0 };
+        if (auditTypeOf(r) === 'income') { cur.income_cents += r.amount_cents; cur.income_count += 1; }
+        else { cur.expense_cents += r.amount_cents; cur.expense_count += 1; }
+        map.set(k, cur);
+      }
+      return [...map.values()].sort((a, b) => a.key.localeCompare(b.key)).map(b => ({
+        [label]: b.key,
+        total_cents: b.expense_cents, total: centsToYuan(b.expense_cents), count: b.expense_count,
+        income_cents: b.income_cents, income: centsToYuan(b.income_cents), income_count: b.income_count,
+      }));
+    };
+    const daily = bucket(r => auditDayKeyOf(r.timestamp), 'date');
+    const monthly = bucket(r => auditMonthKeyOf(r.timestamp), 'month');
+    // 兼容旧字段名：柱状图分别取支出/入账
+    const incomeDaily = daily.filter(d => d.income_cents > 0).map(d => ({ date: d.date, total_cents: d.income_cents, total: d.income, count: d.income_count }));
+    const incomeMonthly = monthly.filter(m => m.income_cents > 0).map(m => ({ month: m.month, total_cents: m.income_cents, total: m.income, count: m.income_count }));
 
     // 当前自然月（摘要卡片固定看本月，与筛选无关）
     const cmKey = auditMonthKeyOf(now);
@@ -6325,15 +6769,17 @@ async function handleAuditRoutes(req, res) {
         date: auditDayKeyOf(now),
         total_cents: todayCents,
         total: centsToYuan(todayCents),
-        count: todayExp.length,
+        count: todayExp.filter(r => r.amount_cents > 0).length,
         income_cents: todayIncomeCents,
         income: centsToYuan(todayIncomeCents),
-        income_count: todayInc.length,
+        income_count: todayInc.filter(r => r.amount_cents > 0).length,
       },
       top_category: agg.by_category[0] || null,
       by_category: agg.by_category,
       daily,
       monthly,
+      income_daily: incomeDaily,
+      income_monthly: incomeMonthly,
       current_month: {
         month: cmKey,
         total_cents: cmAgg.total_cents,
@@ -6352,10 +6798,10 @@ async function handleAuditRoutes(req, res) {
           date: auditDayKeyOf(now),
           total_cents: todayCents,
           total: centsToYuan(todayCents),
-          count: todayExp.length,
+          count: todayExp.filter(r => r.amount_cents > 0).length,
           income_cents: todayIncomeCents,
           income: centsToYuan(todayIncomeCents),
-          income_count: todayInc.length,
+          income_count: todayInc.filter(r => r.amount_cents > 0).length,
         },
       },
     });
@@ -6433,6 +6879,8 @@ async function handleProactiveRoutes(req, res) {
         tool_calls: formatToolCallBlock(),
         sleep_block: formatSleepBlock(),
         sleep_days: groupSleepByDay().slice(-14),
+        period_block: formatPeriodBlock(),
+        meds_block: formatMedsBlock(),
         weather_block: formatWeatherBlock(),
         weather_line: formatWeatherLine(),
         snapshot_text: snapshotToText(proactiveSnapshot()),

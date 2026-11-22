@@ -34,7 +34,7 @@ globalThis.escapeHtml = x => x; globalThis.closeSidebar = () => {};
 globalThis.fetch = () => Promise.reject(new Error('no fetch in render'));
 
 const A = new Function(auditJs + '\n' + frb + `
-  return { auditState, auditDrawBar, auditBarItems, auditYAxis, auditYuanShort, auditDayKeyOf, auditCurrentMonthKey, auditFmtDay, auditYuan };
+  return { auditState, auditChart, auditDrawBar, auditBarItems, auditYAxis, auditYuanShort, auditDayKeyOf, auditCurrentMonthKey, auditFmtDay, auditYuan };
 `)();
 
 const monthKey = A.auditCurrentMonthKey();
@@ -49,6 +49,7 @@ function mkDaily(map) {
 
 const DATASET = process.env.DS || 'two';
 let daily = {}, monthly = [], monthSel = monthKey;
+const incDaily = {}, incMonthly = [];
 if (DATASET === 'two') {
   daily = { 1: 6230, 2: 990 };
 } else if (DATASET === 'spread') {
@@ -67,13 +68,27 @@ if (DATASET === 'two') {
 } else if (DATASET === 'past') {
   monthSel = '2026-10';
   for (let d = 1; d <= 31; d++) if (d % 3 !== 0) daily[d] = 800 + ((d * 977) % 7000);
+} else if (DATASET === 'mixed') {
+  // 支出 + 入账并排（验证双色柱版式）
+  monthSel = '2026-10';
+  for (let d = 1; d <= 31; d++) {
+    if (d % 3 !== 0) daily[d] = 800 + ((d * 977) % 7000);
+    if (d % 5 === 0) incDaily[d] = 3000 + ((d * 613) % 5000);
+  }
 } else if (DATASET === 'pastsparse') {
   monthSel = '2026-10';
   [2, 7, 15, 23, 28].forEach((d, i) => { daily[d] = 4000 + i * 3500; });
 }
 
 A.auditState.month = monthSel;
-const sum = { daily: mkDaily(daily), monthly, total_cents: 0, count: 0, by_category: [] };
+A.auditChart.barType = process.env.TYPE === 'income' ? 'income' : 'expense';
+const mkSeries = (map, label) => Object.entries(map).map(([k, c]) => ({ [label]: `${monthSel || monthKey}-${String(k).padStart(2,'0')}`, total_cents: c, total: c / 100, count: 1 }));
+const sum = {
+  daily: mkDaily(daily),
+  income_daily: mkSeries(incDaily, 'date'),
+  monthly, income_monthly: incMonthly,
+  total_cents: 0, count: 0, by_category: [],
+};
 A.auditState.sum = sum;
 A.auditDrawBar(sum);
 const outDir = path.join(HERE, 'out');

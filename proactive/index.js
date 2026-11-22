@@ -216,6 +216,7 @@ async function runTick(opts = {}) {
   } else {
     delivered = await api.deliver({
       text: gen.text, model: gen.model, convId: gen.convId, usage: gen.usage,
+      thought: gen.thought || '',
       meta: { trigger: trigger.source, category: d.category, urgency: d.urgency, emotional_context: d.emotional_context, tone_hint: d.tone_hint, stage1: d },
     });
   }
