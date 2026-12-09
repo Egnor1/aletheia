@@ -11,6 +11,7 @@ import android.os.Bundle
 import android.provider.MediaStore
 import android.provider.Settings
 import android.view.ViewGroup
+import android.webkit.GeolocationPermissions
 import android.webkit.PermissionRequest
 import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
@@ -41,6 +42,9 @@ class MainActivity : ComponentActivity() {
 
     /** 网页里 getUserMedia 的挂起请求：等系统权限结果回来再 grant/deny */
     private val pendingMediaRequests = mutableListOf<PermissionRequest>()
+
+    /** 网页 geolocation 的挂起请求：等系统定位权限结果回来再 invoke(origin, allow, retain) */
+    private val pendingGeoRequests = mutableListOf<Pair<String, GeolocationPermissions.Callback>>()
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -95,6 +99,25 @@ class MainActivity : ComponentActivity() {
     // ===== 网页 getUserMedia（🎙 录音 / 📷 相机）=====
     // 关键：先申请 Android 运行时权限，拿到结果再 request.grant()。
     // 只 grant 不申请系统权限时，页面拿到的 MediaStream 是空的（表现像"点了没反应"）。
+    // ===== 网页 navigator.geolocation（D.O. 天气卡「用当前位置」）=====
+    // 系统权限和 WebChromeClient 的 onGeolocationPermissionsShowPrompt 两处都要有，
+    // 少了任何一处页面拿到的都是 PERMISSION_DENIED。
+    fun requestLocationPermission(origin: String, callback: GeolocationPermissions.Callback) {
+        val needed = arrayOf(
+            Manifest.permission.ACCESS_FINE_LOCATION,
+            Manifest.permission.ACCESS_COARSE_LOCATION,
+        )
+        val missing = needed.filter {
+            ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED
+        }
+        if (missing.isEmpty()) {
+            callback.invoke(origin, true, false)
+            return
+        }
+        pendingGeoRequests.add(origin to callback)
+        ActivityCompat.requestPermissions(this, missing.toTypedArray(), REQ_LOCATION_PERMISSION)
+    }
+
     fun requestMediaPermission(request: PermissionRequest) {
         val needed = buildList {
             if (request.resources.contains(PermissionRequest.RESOURCE_VIDEO_CAPTURE)) {
@@ -125,6 +148,15 @@ class MainActivity : ComponentActivity() {
         grantResults: IntArray
     ) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == REQ_LOCATION_PERMISSION) {
+            // Android 12+ 允许只给"大致位置"（粗定位 granted、精定位 denied）→ 用 any 就算通过
+            val ok = grantResults.isNotEmpty() &&
+                    grantResults.any { it == PackageManager.PERMISSION_GRANTED }
+            val pending = pendingGeoRequests.toList()
+            pendingGeoRequests.clear()
+            pending.forEach { (origin, cb) -> cb.invoke(origin, ok, false) }
+            return
+        }
         if (requestCode != REQ_MEDIA_PERMISSION) return
         val granted = grantResults.isNotEmpty() &&
             grantResults.all { it == PackageManager.PERMISSION_GRANTED }
@@ -143,6 +175,7 @@ class MainActivity : ComponentActivity() {
     companion object {
         @Volatile var isInForeground = false
         private const val REQ_MEDIA_PERMISSION = 0x6d64
+        private const val REQ_LOCATION_PERMISSION = 0x6c6f
     }
 }
 
@@ -215,6 +248,14 @@ fun DaemonWebView(
 
                     override fun onPermissionRequestCanceled(request: PermissionRequest) {
                         activity.cancelMediaPermission(request)
+                    }
+
+                    // 📍 navigator.geolocation：WebView 默认直接拒绝，必须显式放行
+                    override fun onGeolocationPermissionsShowPrompt(
+                        origin: String,
+                        callback: GeolocationPermissions.Callback
+                    ) {
+                        activity.requestLocationPermission(origin, callback)
                     }
 
                     override fun onShowFileChooser(
