@@ -1893,7 +1893,31 @@ const WIND_DIRS = ['北', '东北', '东', '东南', '南', '西南', '西', '�
 
 const weatherState = { at: 0, cities: [], err: '', lastWarnAt: 0 };
 
+// 数据源模型：默认用中国气象局 CMA GRAPES 全球模式（和中国天气 App 同源，比全球 best_match 更贴本地）。
+// 可配 WEATHER_MODEL=best_match 回到全球混合模式。
+const WEATHER_MODEL = String(process.env.WEATHER_MODEL || 'cma_grapes_global').trim();
+
+// 坐标可用 UI 里「用当前位置」覆盖（写 health/weather-cities.json），优先级高于环境变量
+const WEATHER_CITIES_PATH = path.join(HEALTH_DIR, 'weather-cities.json');
+let weatherCityOverride = null;
+function loadWeatherCitiesOverride() {
+  try {
+    const arr = JSON.parse(fs.readFileSync(WEATHER_CITIES_PATH, 'utf8'));
+    if (Array.isArray(arr)) {
+      const clean = arr.map(c => ({
+        name: String((c && c.name) || '').slice(0, 24),
+        lat: Number(c && c.lat),
+        lon: Number(c && c.lon),
+      })).filter(c => c.name && Number.isFinite(c.lat) && Number.isFinite(c.lon));
+      if (clean.length) return clean;
+    }
+  } catch {}
+  return null;
+}
+
 function weatherCityList() {
+  const ov = weatherCityOverride || loadWeatherCitiesOverride();
+  if (ov && ov.length) return ov;
   const raw = String(process.env.WEATHER_CITIES || '').trim();
   const out = [];
   if (raw) {
@@ -2011,7 +2035,10 @@ async function fetchCityWeather(c) {
     + `?latitude=${c.lat}&longitude=${c.lon}`
     + '&current=temperature_2m,relative_humidity_2m,apparent_temperature,precipitation,weather_code,wind_speed_10m,wind_direction_10m,is_day'
     + '&hourly=precipitation_probability,temperature_2m'
+    // 15 分钟级降水（临近预报）：用来判断「接下来 1~2 小时会不会下」
+    + '&minutely_15=precipitation,precipitation_probability&forecast_minutely_15=8'
     + '&daily=weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max,sunrise,sunset'
+    + (WEATHER_MODEL && WEATHER_MODEL !== 'best_match' ? `&models=${encodeURIComponent(WEATHER_MODEL)}` : '')
     + `&timezone=${encodeURIComponent(WEATHER_TZ)}&forecast_days=3`;
   const aUrl = 'https://air-quality-api.open-meteo.com/v1/air-quality'
     + `?latitude=${c.lat}&longitude=${c.lon}`
@@ -2057,12 +2084,28 @@ async function fetchCityWeather(c) {
     });
   }
 
+  // 未来 2 小时（15 分钟一档）：临近降水判断
+  const next2h = [];
+  const mnTimes = fc.minutely_15?.time || [];
+  const mnPrecip = fc.minutely_15?.precipitation || [];
+  const mnPop = fc.minutely_15?.precipitation_probability || [];
+  for (let i = 0; i < mnTimes.length && next2h.length < 8; i++) {
+    if (String(mnTimes[i]) < nowIso.slice(0, 16)) continue;   // 丢掉已过去的档位
+    next2h.push({
+      time: String(mnTimes[i]).slice(11, 16),
+      mm: Number.isFinite(mnPrecip[i]) ? mnPrecip[i] : null,
+      pop: Number.isFinite(mnPop[i]) ? mnPop[i] : null,
+    });
+  }
+
   const aqiCur = aq?.current || {};
   return {
     name: c.name,
     lat: c.lat,
     lon: c.lon,
+    model: WEATHER_MODEL || 'best_match',
     time: nowIso.replace('T', ' '),
+    next2h,
     now: {
       temp: cur.temperature_2m,
       feels: cur.apparent_temperature,
@@ -2158,6 +2201,15 @@ function formatWeatherBlock() {
     const pops = (c.hours || []).map(h => h.pop).filter(v => Number.isFinite(v));
     if (pops.length >= 3 && Math.max(...pops) >= 20) {
       out.push(`未来 6 小时降水概率：${pops.map(p => p + '%').join(' → ')}`);
+    }
+    // 15 分钟级临近降水（比 6 小时那条更准，雨马上要下时靠它）
+    const n2 = (c.next2h || []).filter(x => Number.isFinite(x.mm) || Number.isFinite(x.pop));
+    if (n2.length >= 2) {
+      const wet = n2.filter(x => (Number(x.mm) || 0) >= 0.1 || (Number(x.pop) || 0) >= 40);
+      if (wet.length) {
+        out.push(`未来 2 小时（15 分钟一档）：${n2.slice(0, 8).map(x =>
+          `${x.time} ${Number.isFinite(x.mm) ? x.mm + 'mm' : '-'}${Number.isFinite(x.pop) ? '/' + x.pop + '%' : ''}`).join('，')}`);
+      }
     }
     if (c.aqi && (Number.isFinite(c.aqi.pm25) || Number.isFinite(c.aqi.usAqi))) {
       const ab = [];
@@ -2415,6 +2467,21 @@ function periodAppend(payload) {
   if (!Number.isFinite(ts)) return null;
   if (ts < now - PERIOD_KEEP_DAYS * 86400000) return null;        // 太老，拒收且不落盘
   if (ts > now + HEALTH_STORE_MAX_FUTURE_MS) return null;
+
+  // 「经期结束」标记：只有时间，没有流量/痛经。
+  // 有了它就不必再靠「10 天内没新记录」去猜 —— 猜出来的天数会一直涨到第 10 天。
+  if (payload && payload.type === 'end') {
+    const endEntry = { id: newHealthId('p', ts), ts, type: 'end', _recorded_ts: now };
+    periodCache.push(endEntry);
+    periodCache.sort((a, b) => a.ts - b.ts);
+    try {
+      appendHealthMonth('period', healthMonthKey(ts), endEntry);
+    } catch (e) {
+      console.error('[period] write error:', e.message);
+    }
+    return endEntry;
+  }
+
   const flow = PERIOD_FLOW_KEYS.includes(payload.flow) ? payload.flow : null;
   if (!flow) return null;
   const cramps = PERIOD_CRAMP_KEYS.includes(payload.cramps) ? payload.cramps : null;
@@ -2433,16 +2500,33 @@ function periodAppend(payload) {
   return entry;
 }
 
-// 按「间隔 <10 天」聚成一次次经期 → [{ start, end, days:[entry] }]
+// 把记录聚成一次次经期 → [{ start, end, days:[entry], endTs }]
+// 断段条件有两个：① 间隔 ≥ 10 天（多半是漏记）② 撞到「经期结束」标记
+// 注意必须**按时间轴一起走**：结束标记要在分组过程中就生效，
+// 不能等分完组再挂 —— 否则「结束后又记了一天」会被并回上一段（踩过）。
 function periodGroups(entries = periodCache) {
+  const list = Array.isArray(entries) ? entries.filter(e => e && Number.isFinite(e.ts)) : [];
+  // 同一时间戳时「日子」排在「结束」前面：记了今天的量、今天就结束，符合直觉
+  const rank = e => (e.type === 'end' ? 1 : 0);
+  const timeline = list.slice().sort((a, b) => (a.ts - b.ts) || (rank(a) - rank(b)));
+
   const groups = [];
-  for (const e of entries) {
-    const last = groups[groups.length - 1];
-    if (last && e.ts - last.end < PERIOD_GROUP_GAP_MS) {
-      last.end = e.ts;
-      last.days.push(e);
+  let cur = null;
+  for (const e of timeline) {
+    if (e.type === 'end') {
+      // 只在「当前这段还没关、且结束时间不早于本段开始」时生效；没段可关就忽略
+      if (cur && cur.endTs == null && e.ts >= cur.start) {
+        cur.endTs = e.ts;
+        cur = null;
+      }
+      continue;
+    }
+    if (cur && e.ts - cur.end < PERIOD_GROUP_GAP_MS) {
+      cur.end = e.ts;
+      cur.days.push(e);
     } else {
-      groups.push({ start: e.ts, end: e.ts, days: [e] });
+      cur = { start: e.ts, end: e.ts, days: [e], endTs: null };
+      groups.push(cur);
     }
   }
   return groups;
@@ -2451,25 +2535,42 @@ function periodGroups(entries = periodCache) {
 function periodSummary() {
   const now = Date.now();
   const groups = periodGroups();
-  const latest = periodCache.length ? periodCache[periodCache.length - 1] : null;
+  // 注意：「最近一条」只算有流量/痛经的那条 —— 结束标记也在 periodCache 里，
+  // 直接取末元素会拿成 {type:'end'}，卡片就没流量痛经可显示了
+  const dayEntries = (periodCache || []).filter(e => e && e.type !== 'end' && Number.isFinite(e.ts));
+  const latest = dayEntries.length ? dayEntries[dayEntries.length - 1] : null;
+  const latestEnd = [...(periodCache || [])].reverse().find(e => e && e.type === 'end' && Number.isFinite(e.ts)) || null;
   const g = groups.length ? groups[groups.length - 1] : null;
   // 周期 = 相邻两次经期起点的间隔
   const starts = groups.map(x => x.start);
   const cycles = [];
   for (let i = 1; i < starts.length; i++) cycles.push(Math.round((starts[i] - starts[i - 1]) / 86400000));
   const recentCycles = cycles.slice(-6);
+
+  // 最近一段经期的样子（进行中或已结束都给）
+  const lastPeriod = g ? {
+    start: g.start,
+    last_day: g.end,                          // 最后一个「记了流量」的日子
+    end_ts: g.endTs != null ? g.endTs : null, // 结束标记（没点就是 null）
+    recorded_days: g.days.length,
+    duration_days: Math.floor(((g.endTs != null ? g.endTs : g.end) - g.start) / 86400000) + 1,
+  } : null;
+
   return {
     latest,
-    // 最近一次经期在 10 天内 → 认为还在进行中
-    ongoing: g && (now - g.end < PERIOD_GROUP_GAP_MS)
+    latest_end: latestEnd,
+    // 没点「结束」、且最后一条记录还在 10 天内 → 认为经期还在进行
+    ongoing: g && g.endTs == null && (now - g.end < PERIOD_GROUP_GAP_MS)
       ? { start: g.start, end: g.end, days: g.days.length, day_index: Math.floor((now - g.start) / 86400000) + 1 }
       : null,
+    last_period: lastPeriod,
+    is_open: !!(g && g.endTs == null),        // 最近一段还没点结束 → 前端才露「结束」按钮
     since_last_days: latest ? Math.floor((now - latest.ts) / 86400000) : null,
     cycle_days: cycles.length ? cycles[cycles.length - 1] : null,
     avg_cycle_days: recentCycles.length ? Math.round(recentCycles.reduce((a, b) => a + b, 0) / recentCycles.length) : null,
     avg_cycle_samples: recentCycles.length,
-    recent: periodCache.slice(-10).reverse(),
-    count: periodCache.length,
+    recent: (periodCache || []).slice(-10).reverse(),
+    count: (periodCache || []).length,
     // 选项表跟着服务端白名单走，前端不用再维护一份
     flows: PERIOD_FLOWS,
     cramps_options: PERIOD_CRAMPS,
@@ -2564,14 +2665,19 @@ function formatPeriodBlock() {
   if (!s.latest) return '';
   if (Date.now() - s.latest.ts > 90 * 86400000) return '';   // 90 天没新记录就不注入
   const lines = ['[月经]'];
+  const lp = s.last_period;
   if (s.ongoing) {
     lines.push(`经期进行中：${healthDayKey(s.ongoing.start)} 开始，第 ${s.ongoing.day_index} 天（已记 ${s.ongoing.days} 天）`);
+  } else if (lp && lp.end_ts != null) {
+    // 用户点了「结束」—— 明确说已结束 + 持续几天，别让模型以为还在流
+    lines.push(`上次经期：${healthDayKey(lp.start)} → ${healthDayKey(lp.end_ts)}，共 ${lp.duration_days} 天（已结束）`);
   } else if (s.since_last_days != null) {
-    lines.push(`距上次记录：${s.since_last_days} 天`);
+    lines.push(`距上次记录：${s.since_last_days} 天（没点结束，按最后一条记录算）`);
   }
   if (s.cycle_days) lines.push(`上次周期：${s.cycle_days} 天`);
   if (s.avg_cycle_days) lines.push(`平均周期：${s.avg_cycle_days} 天（近 ${s.avg_cycle_samples} 次）`);
-  lines.push('最近记录：' + periodCache.slice(-3).reverse()
+  const dayEntries = periodCache.filter(e => e && e.type !== 'end');
+  lines.push('最近记录：' + dayEntries.slice(-3).reverse()
     .map(e => `${healthDayKey(e.ts)} 流量${PERIOD_FLOW_LABEL[e.flow]} / 痛经${PERIOD_CRAMP_LABEL[e.cramps]}`)
     .join('；'));
   lines.push('[月经结束]');
@@ -3400,6 +3506,10 @@ function convList(res) {
 function convGet(res, id) {
   const conv = readConv(id);
   if (!conv) return reply(res, 404, { error: 'not found' });
+  // 附带摘要水位：前端据此恢复 historyOffset，避免刷新后 offset=0 把整段历史（动辄 20MB+）
+  // 每轮重传一遍 —— 长对话再发几张图就会被 48MB 上限挡住。只读不写盘。
+  const sm = loadSummary(id);
+  if (sm && Number.isFinite(sm.summarizedCount)) conv.summary_summarized_count = sm.summarizedCount;
   return reply(res, 200, conv);
 }
 
@@ -3835,6 +3945,48 @@ function handleRequest(req, res) {
     refreshWeather().finally(() => reply(res, 200, { ok: true, updated_at: weatherState.at, error: weatherState.err || null, cities: weatherState.cities.length }));
     return;
   }
+  // --- 用当前位置覆盖城市坐标（UI「用当前位置」按钮；写 health/weather-cities.json，优先级高于 .env）---
+  if (req.method === 'POST' && (req.url || '').split('?')[0] === '/api/weather/location') {
+    // handleRequest 不是 async，读 body 要 await → 用 IIFE 包一层
+    (async () => {
+    let body;
+    try { body = await readJsonBody(req, 8 * 1024); } catch (e) { return reply(res, 400, { error: e.message }); }
+    // {reset:true} → 清掉覆盖，回落到 .env 里的城市坐标
+    if (body && body.reset) {
+      try { fs.unlinkSync(WEATHER_CITIES_PATH); } catch {}
+      weatherCityOverride = null;
+      return refreshWeather().finally(() => reply(res, 200, {
+        ok: true, reset: true, cities: weatherCityList(), line: formatWeatherLine(),
+      }));
+    }
+    const lat = Number(body && body.lat), lon = Number(body && body.lon);
+    if (!Number.isFinite(lat) || !Number.isFinite(lon) || Math.abs(lat) > 90 || Math.abs(lon) > 180) {
+      return reply(res, 400, { error: 'lat/lon 不合法' });
+    }
+    const name = String((body && body.name) || '').trim().slice(0, 24) || '当前位置';
+    const list = Array.isArray(body && body.multiple) && body.multiple.length
+      ? body.multiple
+      : [{ name, lat, lon }];
+    const clean = list.map(c => ({
+      name: String((c && c.name) || '').trim().slice(0, 24) || '当前位置',
+      lat: Number(c && c.lat), lon: Number(c && c.lon),
+    })).filter(c => Number.isFinite(c.lat) && Number.isFinite(c.lon));
+    if (!clean.length) return reply(res, 400, { error: '没有合法坐标' });
+    try {
+      fs.mkdirSync(HEALTH_DIR, { recursive: true });
+      fs.writeFileSync(WEATHER_CITIES_PATH, JSON.stringify(clean, null, 2), 'utf8');
+    } catch (e) {
+      return reply(res, 500, { error: '保存失败: ' + e.message });
+    }
+    weatherCityOverride = clean;
+    console.log(`[weather] 坐标已更新为 ${clean.map(c => `${c.name}(${c.lat},${c.lon})`).join(' / ')}`);
+    refreshWeather().finally(() => reply(res, 200, {
+      ok: true, cities: clean, refreshed: weatherState.cities.length,
+      line: formatWeatherLine(),
+    }));
+    })().catch(e => reply(res, 500, { error: e.message }));
+    return;
+  }
 
   // --- Health data query ---
   if (req.method === 'GET' && req.url === '/api/health') {
@@ -4046,7 +4198,7 @@ function handleRequest(req, res) {
     return;
   }
 
-  // --- 月经记录（时间 / 流量 / 痛经）---
+  // --- 月经记录（时间 / 流量 / 痛经，或一条「经期结束」标记 type:'end'）---
   if (req.method === 'POST' && req.url === '/api/period') {
     let body = '';
     req.on('data', chunk => { body += chunk; });
@@ -4054,11 +4206,14 @@ function handleRequest(req, res) {
       let parsed;
       try { parsed = JSON.parse(body || '{}'); } catch { return reply(res, 400, { error: 'Invalid JSON' }); }
       if (!Number.isFinite(Number(parsed.ts))) return reply(res, 400, { error: 'ts required（epoch 毫秒）' });
-      if (!PERIOD_FLOW_KEYS.includes(parsed.flow)) return reply(res, 400, { error: `flow 必须是 ${PERIOD_FLOW_KEYS.join(' / ')}` });
-      if (!PERIOD_CRAMP_KEYS.includes(parsed.cramps)) return reply(res, 400, { error: `cramps 必须是 ${PERIOD_CRAMP_KEYS.join(' / ')}` });
+      const isEnd = parsed.type === 'end';
+      // 结束标记不需要流量/痛经，其余记录必须带
+      if (!isEnd && !PERIOD_FLOW_KEYS.includes(parsed.flow)) return reply(res, 400, { error: `flow 必须是 ${PERIOD_FLOW_KEYS.join(' / ')}` });
+      if (!isEnd && !PERIOD_CRAMP_KEYS.includes(parsed.cramps)) return reply(res, 400, { error: `cramps 必须是 ${PERIOD_CRAMP_KEYS.join(' / ')}` });
       const entry = periodAppend(parsed);
       if (!entry) return reply(res, 400, { error: '记录时间不在允许范围（只保留最近 400 天）' });
-      console.log(`[period] recorded ${healthDayKey(entry.ts)} flow=${entry.flow} cramps=${entry.cramps}`);
+      if (isEnd) console.log(`[period] 经期结束 ${healthDayKey(entry.ts)}`);
+      else console.log(`[period] recorded ${healthDayKey(entry.ts)} flow=${entry.flow} cramps=${entry.cramps}`);
       reply(res, 200, { ok: true, entry, count: periodCache.length });
     });
     return;
@@ -4225,16 +4380,22 @@ function handleRequest(req, res) {
   if (req.method === 'POST' && req.url === '/api/chat/stream') {
     // 请求体上限：音视频请走 /api/media/upload（请求体里只放 file_data 引用）
     const MAX_CHAT_BODY = 48 * 1024 * 1024;
+    const MAX_CHAT_BODY_WARN = 12 * 1024 * 1024;   // 超过就记一笔，方便事后查是谁把 body 撑大的
     let body = '';
     let bodyTooBig = false;
+    let bodyWarned = false;
     req.on('data', chunk => {
       if (bodyTooBig) return;
       body += chunk;
+      if (!bodyWarned && body.length > MAX_CHAT_BODY_WARN) {
+        bodyWarned = true;
+        console.warn(`[chat/stream] 请求体已 ${(body.length / 1048576).toFixed(1)}MB（content-length=${req.headers['content-length'] || '?'}）——多半是历史 + inline 图片累积`);
+      }
       if (body.length > MAX_CHAT_BODY) {
         bodyTooBig = true;
+        console.warn(`[chat/stream] 请求体超过 ${MAX_CHAT_BODY / 1048576}MB，拒绝（已收 ${(body.length / 1048576).toFixed(1)}MB）`);
         body = '';
-        console.warn(`[chat/stream] 请求体超过 ${MAX_CHAT_BODY / 1048576}MB，拒绝`);
-        reply(res, 413, { error: `请求体过大（上限 ${MAX_CHAT_BODY / 1048576}MB）：音频/视频请走 /api/media/upload，请求里只放 file_data 引用` });
+        reply(res, 413, { error: `请求体过大（上限 ${MAX_CHAT_BODY / 1048576}MB）：历史里的图片是 base64 内联的，攒多了就会超。开一个新对话，或在当前对话里删掉带图片/附件的消息再发；音频/视频请走 /api/media/upload，请求里只放 file_data 引用` });
       }
     });
     req.on('end', async () => {
@@ -5345,9 +5506,9 @@ function handleRequest(req, res) {
     body += chunk;
     if (body.length > MAX_CHAT_BODY) {
       bodyTooBig = true;
+      console.warn(`[chat] 请求体超过 ${MAX_CHAT_BODY / 1048576}MB，拒绝（已收 ${(body.length / 1048576).toFixed(1)}MB）`);
       body = '';
-      console.warn(`[chat] 请求体超过 ${MAX_CHAT_BODY / 1048576}MB，拒绝`);
-      reply(res, 413, { error: `请求体过大（上限 ${MAX_CHAT_BODY / 1048576}MB）` });
+      reply(res, 413, { error: `请求体过大（上限 ${MAX_CHAT_BODY / 1048576}MB）：历史里的图片是 base64 内联的，攒多了就会超。开一个新对话，或在当前对话里删掉带图片/附件的消息再发` });
     }
   });
   req.on('end', async () => {

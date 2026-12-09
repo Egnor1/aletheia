@@ -306,6 +306,15 @@
   .mon-chip.on { border-color: #3d7a55; color: #6fcf8f; }
   .mon-chip.warn { border-color: #7a6a3d; color: #d8c37a; }
   .mon-empty { color: #666; font-size: 12px; padding: 6px 0; }
+  /* 天气卡：数据源标签 + 定位按钮 */
+  .do-wx-src { font-size: 10px; color: #777; border: 1px solid #3a3a3a; border-radius: 3px; padding: 0 4px; margin-left: 6px; vertical-align: middle; }
+  .do-wx-head-right { display: flex; align-items: center; gap: 8px; }
+  .do-wx-loc {
+    font-size: 11px; color: #9ab; background: transparent; border: 1px solid #3a3a3a;
+    border-radius: 4px; padding: 2px 7px; cursor: pointer; font-family: inherit;
+  }
+  .do-wx-loc:hover { border-color: #555; color: #cde; }
+  .do-wx-loc:disabled { opacity: .55; cursor: default; }
   .mon-note { color: #666; font-size: 11px; margin-top: 10px; line-height: 1.6; }
 
   /* ===== D.O. Dashboard ===== */
@@ -1640,6 +1649,14 @@
   }
   .do-quick-pill:hover { border-color: #3d6a86; color: #cfe6f5; }
   .do-quick-pill:disabled { opacity: 0.5; cursor: default; }
+  /* 「经期结束」按钮：琥珀色，和流量/痛经的 warm 色系一致，但比「记录」轻 */
+  .do-end-btn {
+    background: #2a2318; border: 1px solid #5a4526; color: #e0b46a;
+    font-size: 12px; padding: 5px 11px; border-radius: 6px;
+    cursor: pointer; font-family: inherit; transition: none; white-space: nowrap;
+  }
+  .do-end-btn:hover { border-color: #8a6a2a; color: #f0d8a8; }
+  .do-end-btn:disabled { opacity: 0.5; cursor: default; }
 
   /* 天气卡片（D.O. 底部，和其它 do-card 一样的普通灰卡） */
   .do-wx-card {
@@ -2514,10 +2531,12 @@ document.getElementById('imgUpload').addEventListener('change', (e) => {
   files.forEach(file => {
     if (!file.type.startsWith('image/')) return;
     const reader = new FileReader();
-    reader.onload = () => {
-      const dataUrl = reader.result;
+    reader.onload = async () => {
+      // 原图直接内联 base64 会撑爆请求体（几 MB/张）→ 先缩到长边 1568
+      const shrunk = await shrinkImageDataUrl(reader.result, file.type, file.size);
+      const dataUrl = shrunk.dataUrl;
       const base64 = dataUrl.split(',')[1];
-      pendingImages.push({ base64, mimeType: file.type, dataUrl });
+      pendingImages.push({ base64, mimeType: shrunk.mimeType, dataUrl });
       refreshImgPreview();
       runBtn.classList.add('active');
     };
@@ -2919,10 +2938,11 @@ function openCameraFileFallback(reason) {
     const file = e.target.files && e.target.files[0];
     if (!file) return;
     const reader = new FileReader();
-    reader.onload = () => {
-      const dataUrl = reader.result;
+    reader.onload = async () => {
+      const shrunk = await shrinkImageDataUrl(reader.result, file.type, file.size);
+      const dataUrl = shrunk.dataUrl;
       const base64 = dataUrl.split(',')[1];
-      pendingImages.push({ base64, mimeType: file.type, dataUrl });
+      pendingImages.push({ base64, mimeType: shrunk.mimeType, dataUrl });
       refreshImgPreview();
       runBtn.classList.add('active');
     };
@@ -2935,10 +2955,14 @@ function capturePhoto(btn) {
   const modal = btn.closest('.camera-modal');
   const video = modal.querySelector('video');
   const canvas = modal.querySelector('canvas');
-  canvas.width = video.videoWidth;
-  canvas.height = video.videoHeight;
-  canvas.getContext('2d').drawImage(video, 0, 0);
-  const dataUrl = canvas.toDataURL('image/jpeg', 0.85);
+  // 直接按长边 1568 画，别先按传感器全分辨率再 toDataURL（一张 12MP 照片 ~5MB base64）
+  const srcW = video.videoWidth || 1280;
+  const srcH = video.videoHeight || 720;
+  const scale = Math.max(srcW, srcH) > IMG_MAX_EDGE ? IMG_MAX_EDGE / Math.max(srcW, srcH) : 1;
+  canvas.width = Math.max(1, Math.round(srcW * scale));
+  canvas.height = Math.max(1, Math.round(srcH * scale));
+  canvas.getContext('2d').drawImage(video, 0, 0, canvas.width, canvas.height);
+  const dataUrl = canvas.toDataURL('image/jpeg', IMG_JPEG_QUALITY);
   const base64 = dataUrl.split(',')[1];
   pendingImages.push({ base64, mimeType: 'image/jpeg', dataUrl });
   refreshImgPreview();
@@ -3191,6 +3215,87 @@ function resetHistoryOffset(conv) {
   if (conv) conv._historyOffset = 0;
 }
 
+// ===== 请求体积控制（API Error 413 治理，2026-11-27） =====
+// 起因：图片一律以原始分辨率 base64 内联在 chatHistory 里，聊天越久体积越大；
+// 再加上刷新后 historyOffset 丢失（每轮都重传整段历史，实测 21MB），几张手机原图就能把
+// /api/chat/stream 的 48MB 上限顶爆 → 服务端直接 413。
+// 三条对策：① 发图前缩放重编码；② 老轮次图片换成 [image] 占位；③ 载入时恢复 historyOffset。
+const IMG_MAX_EDGE = 1568;               // Gemini 视觉输入的甜点边长，再大也不涨细节
+const IMG_JPEG_QUALITY = 0.85;
+const IMG_SHRINK_MIN_BYTES = 300 * 1024; // 原图本来就小就别重编码（免得画质白掉）
+const KEEP_INLINE_IMAGES = 6;            // 历史里最多保留最近 N 条带图消息的原图
+
+// 把图片 dataUrl 缩到长边 ≤ IMG_MAX_EDGE 并转 JPEG；失败/不该动就原样返回
+async function shrinkImageDataUrl(dataUrl, mimeType, size) {
+  const raw = { dataUrl, mimeType };
+  try {
+    if (!dataUrl || !String(dataUrl).startsWith('data:image/')) return raw;
+    if ((mimeType || '').toLowerCase() === 'image/gif') return raw;   // 动图重编码会丢帧
+    if (size && size <= IMG_SHRINK_MIN_BYTES) return raw;
+    const img = await new Promise((resolve, reject) => {
+      const i = new Image();
+      i.onload = () => resolve(i);
+      i.onerror = reject;
+      i.src = dataUrl;
+    });
+    const srcW = img.naturalWidth || img.width || 0;
+    const srcH = img.naturalHeight || img.height || 0;
+    if (!srcW || !srcH) return raw;
+    const scale = Math.max(srcW, srcH) > IMG_MAX_EDGE ? IMG_MAX_EDGE / Math.max(srcW, srcH) : 1;
+    const w = Math.max(1, Math.round(srcW * scale));
+    const h = Math.max(1, Math.round(srcH * scale));
+    const cv = document.createElement('canvas');
+    cv.width = w; cv.height = h;
+    const ctx = cv.getContext('2d');
+    if (!ctx) return raw;
+    ctx.fillStyle = '#ffffff';        // PNG 透明底直接转 JPEG 会变黑
+    ctx.fillRect(0, 0, w, h);
+    ctx.drawImage(img, 0, 0, w, h);
+    const out = cv.toDataURL('image/jpeg', IMG_JPEG_QUALITY);
+    if (!out || !out.startsWith('data:image/jpeg') || out.length >= String(dataUrl).length) return raw;
+    return { dataUrl: out, mimeType: 'image/jpeg' };
+  } catch (e) {
+    console.warn('[img] 缩放失败，按原图发送:', e && e.message);
+    return raw;
+  }
+}
+
+// 历史里的 inline 图片只留最近 KEEP_INLINE_IMAGES 条消息的，更早的换成 [image] 占位。
+// 不原地改 chatHistory（那会把本地缓存也毁掉），只改发出去的那份。
+function stripOldInlineImages(contents) {
+  if (!Array.isArray(contents) || contents.length === 0) return contents;
+  const hasInline = (m) => Array.isArray(m && m.parts)
+    && m.parts.some(p => p && (p.inline_data || p.inlineData));
+  let seen = 0;
+  let stripped = 0;
+  const out = contents.slice();
+  for (let i = out.length - 1; i >= 0; i--) {
+    if (!hasInline(out[i])) continue;
+    seen++;
+    if (seen <= KEEP_INLINE_IMAGES) continue;
+    out[i] = {
+      ...out[i],
+      parts: out[i].parts.map(p => (p && (p.inline_data || p.inlineData)) ? { text: '[image]' } : p),
+    };
+    stripped++;
+  }
+  if (stripped > 0) console.log(`[img] 本轮 ${stripped} 张老图片转占位，保留最近 ${KEEP_INLINE_IMAGES} 张原图`);
+  return out;
+}
+
+// 服务端（或上游）报错 → 人话。errData.error 有的接口是字符串、有的是 {message}
+function formatApiError(res, errData) {
+  const e = errData && errData.error;
+  const msg = (typeof e === 'string' ? e : (e && e.message)) || errData && errData.message || res.statusText;
+  if (res.status === 413) {
+    return '请求体太大（413）：这段对话的历史 + 图片已经超过服务端上限。\n'
+      + '· 点右上角 + 新对话继续（人设/system 设定会带过去，只是不带聊天上下文）\n'
+      + '· 或在当前对话里删掉带图片/附件的消息再发\n'
+      + `服务端原始提示：${msg}`;
+  }
+  return `API Error ${res.status}: ${msg}`;
+}
+
 // 裁剪要发给服务端的 contents（只发未被摘要覆盖的尾巴）
 function trimHistoryForRequest(history) {
   const arr = Array.isArray(history) ? history : [];
@@ -3199,7 +3304,8 @@ function trimHistoryForRequest(history) {
   const maxOffset = Math.max(0, arr.length - 4); // 至少留 4 条，且不许越过数组末尾
   if (offset > maxOffset) offset = 0;
   if (conv) conv._historyOffset = offset;
-  return { contents: offset > 0 ? arr.slice(offset) : arr, offset };
+  const tail = offset > 0 ? arr.slice(offset) : arr;
+  return { contents: stripOldInlineImages(tail), offset };
 }
 
 // 把 message.images 的 dataUrl/{data} 形式转成 {_imgKey} 引用（写入 IndexedDB），
@@ -3455,6 +3561,10 @@ async function ensureConvDetailLoaded(conv) {
       conv.settings = mergeRunSettings(full.settings, conv.settings);
       conv.created = full.created || conv.created;
       conv.updated_at = full.updated_at || conv.updated_at;
+      // 服务端摘要已经覆盖了前面这么多条 → 直接把 historyOffset 接回来，
+      // 否则每轮刷新后 offset=0，8079 条 / 21MB 的历史要整段重传（长对话就是这么被 413 挡死的）
+      const n = Math.floor(Number(full.summary_summarized_count) || 0);
+      if (n > 0 && n > (conv._historyOffset || 0)) conv._historyOffset = n;
       conv._detailLoaded = true;
       conv._imagesRestored = false; // 拉来的是 _imgKey 引用，需要恢复
     }
@@ -5781,7 +5891,7 @@ async function callGeminiAPI(history) {
 
     if (!res.ok) {
       const errData = await res.json().catch(() => ({}));
-      throw new Error(`API Error ${res.status}: ${errData.error?.message || res.statusText}`);
+      throw new Error(formatApiError(res, errData));
     }
 
     const data = await res.json();
@@ -5882,7 +5992,7 @@ async function callGeminiStreamAPI(history, callbacks) {
 
     if (!res.ok || !res.body) {
       const errData = await res.json().catch(() => ({}));
-      throw new Error(`API Error ${res.status}: ${errData.error?.message || res.statusText}`);
+      throw new Error(formatApiError(res, errData));
     }
 
     const reader = res.body.getReader();
@@ -7804,6 +7914,37 @@ function aqiTier(aqi) {
   return 6;
 }
 
+// 用手机/浏览器定位刷新天气坐标（比「城市中心」准得多；写 health/weather-cities.json 持久化）
+function wxUseMyLocation(btn) {
+  if (!navigator.geolocation) { alert('这个环境不支持定位'); return; }
+  const old = btn ? btn.textContent : '';
+  if (btn) { btn.disabled = true; btn.textContent = '定位中…'; }
+  const restore = () => { if (btn) { btn.disabled = false; btn.textContent = old || '📍 用当前位置'; } };
+  navigator.geolocation.getCurrentPosition(async (pos) => {
+    try {
+      const lat = Number(pos.coords.latitude.toFixed(4));
+      const lon = Number(pos.coords.longitude.toFixed(4));
+      const res = await fetch('/api/weather/location', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ lat, lon, name: '当前位置' }),
+      });
+      const j = await res.json().catch(() => ({}));
+      if (!res.ok || !j.ok) throw new Error(j.error || ('HTTP ' + res.status));
+      restore();
+      if (typeof doRefresh === 'function') doRefresh();
+      if (typeof showToast === 'function') showToast(`已按定位更新（${lat}, ${lon}）`);
+    } catch (e) {
+      restore();
+      alert('更新失败：' + e.message);
+    }
+  }, (err) => {
+    restore();
+    // WebView 里没放行定位权限时会走到这里（Kotlin 侧需要 onGeolocationPermissionsShowPrompt 放行）
+    alert('定位失败：' + (err && err.message ? err.message : '权限被拒绝') + '\n可以在 App 里允许定位，或者继续用城市中心的坐标。');
+  }, { timeout: 12000, maximumAge: 60000, enableHighAccuracy: false });
+}
+
 function buildWeatherCardHtml(w) {
   if (!w || !Array.isArray(w.cities) || w.cities.length === 0) return '';
   const round = v => (Number.isFinite(v) ? Math.round(v) : '—');
@@ -7837,6 +7978,13 @@ function buildWeatherCardHtml(w) {
     if (Number.isFinite(n.precip) && n.precip > 0) {
       chips.push(`<span class="do-wx-chip wet">☔ 正在下 ${n.precip}mm</span>`);
     }
+    // 15 分钟级临近降水：未来 2 小时内可能下雨时才显示
+    const n2 = (c.next2h || []).filter(x => Number.isFinite(x.mm) || Number.isFinite(x.pop));
+    const wetSoon = n2.filter(x => (Number(x.mm) || 0) >= 0.1 || (Number(x.pop) || 0) >= 40);
+    if (wetSoon.length) {
+      const first = wetSoon[0];
+      chips.push(`<span class="do-wx-chip wet" title="${escHtml(n2.slice(0, 8).map(x => `${x.time} ${Number.isFinite(x.mm) ? x.mm + 'mm' : '-'}${Number.isFinite(x.pop) ? '/' + x.pop + '%' : ''}`).join('，'))}">⛆ ${escHtml(first.time)} ${Number.isFinite(first.mm) ? first.mm + 'mm' : ''}${Number.isFinite(first.pop) ? ' ' + first.pop + '%' : ''} 起有雨</span>`);
+    }
 
     return `<div class="do-wx-city">
       <div class="do-wx-main">
@@ -7855,9 +8003,18 @@ function buildWeatherCardHtml(w) {
   const staleNote = w.fresh === false
     ? `<span class="do-wx-age stale">数据已过期 ${age} 分钟${w.error ? '（' + escHtml(String(w.error).slice(0, 40)) + '）' : ''}</span>`
     : `<span class="do-wx-age">${age} 分钟前更新</span>`;
+  // 数据源：默认 cma_grapes_global（中国气象局），和国内天气 App 同源
+  const src = (w.cities[0] && w.cities[0].model) || '';
+  const srcLabel = src === 'cma_grapes_global' ? 'CMA' : (src === 'best_match' ? '全球混合' : src);
 
   return `<div class="do-wx-card">
-    <div class="do-wx-head"><span class="do-wx-title">天气</span>${staleNote}</div>
+    <div class="do-wx-head">
+      <span class="do-wx-title">天气<span class="do-wx-src" title="数据源：${escHtml(srcLabel)}${escHtml(src)}">${escHtml(srcLabel)}</span></span>
+      <span class="do-wx-head-right">
+        <button class="do-wx-loc" onclick="wxUseMyLocation(this)" title="用手机定位重新取坐标（比城市中心准）">📍 用当前位置</button>
+        ${staleNote}
+      </span>
+    </div>
     ${citiesHtml}
   </div>`;
 }
@@ -8191,14 +8348,19 @@ function buildPeriodSectionHtml(p) {
   const out = ['<div class="do-section-title">月经</div>'];
 
   const latest = p.latest;
+  const lp = p.last_period || null;
   if (latest) {
     const flowTone = DO_PERIOD_FLOW_TONE[latest.flow] || 'cool';
     const crampTone = DO_PERIOD_CRAMP_TONE[latest.cramps] || 'soft';
+    // 右上角状态：进行中 → 「第 N 天」；用户点过结束 → 「已结束 · N 天」
     const statusTag = p.ongoing
       ? `<span class="do-rec-tag tone-hot">经期第 ${p.ongoing.day_index} 天</span>`
-      : '';
+      : (lp && lp.end_ts != null
+        ? `<span class="do-rec-tag tone-soft">已结束 · ${lp.duration_days} 天</span>`
+        : '');
     const meta = [];
     if (p.since_last_days != null) meta.push(p.since_last_days === 0 ? '今天有记录' : `距上次 ${p.since_last_days} 天`);
+    if (lp && lp.end_ts != null) meta.push(`${doFmtMonthDay(lp.start)}→${doFmtMonthDay(lp.end_ts)} 共 ${lp.duration_days} 天`);
     if (p.cycle_days) meta.push(`上次周期 ${p.cycle_days} 天`);
     if (p.avg_cycle_days && p.avg_cycle_samples >= 2) meta.push(`近 ${p.avg_cycle_samples} 次平均 ${p.avg_cycle_days} 天`);
     out.push(`<div class="do-card wide">
@@ -8218,11 +8380,14 @@ function buildPeriodSectionHtml(p) {
   }
 
   // 录入（中间：紧跟摘要，不用翻过历史才能记）
+  // 「结束」只在最近一段还没结束时露出来 —— 记完最后一天点一下，天数就定住，不再是「第 N 天」一直涨
   out.push(`<div class="do-card wide" style="padding:10px 14px">
     <div class="do-card-label" style="margin-bottom:8px">&#129656; 记录月经</div>
     <div class="do-form-row" style="margin-bottom:8px">
       <span class="do-form-label">日期<input class="do-input" type="date" id="doPeriodDate" value="${doUtc8Date(Date.now())}" style="margin-left:4px"></span>
       <button class="do-refresh" id="doPeriodBtn" onclick="doRecordPeriod()" style="margin-left:auto">记录</button>
+      ${p.is_open ? `<button class="do-end-btn" id="doPeriodEndBtn" onclick="doEndPeriod()"
+        title="这一轮结束了（用左边的日期，默认今天）。记错了在下面「最近记录」里点 × 删掉这条结束标记">结束</button>` : ''}
     </div>
     <div class="do-form-row" style="margin-bottom:8px">
       <span class="do-form-label">流量</span>
@@ -8238,20 +8403,26 @@ function buildPeriodSectionHtml(p) {
     </div>
   </div>`);
 
-  // 最近记录（最下面）
+  // 最近记录（最下面）。结束标记单独一行，只显示「结束」标签
   const recent = Array.isArray(p.recent) ? p.recent : [];
   if (recent.length > 0) {
     out.push(`<div class="do-card wide">
       <div class="do-card-label">&#128221; 最近记录（记错了点 × 删）</div>
       <div class="do-sleep-list">
-        ${recent.map(e => `<div class="do-sleep-row">
-          <span class="do-sleep-date">${doFmtMonthDay(e.ts)}</span>
-          <span class="do-tags" style="flex:1">
-            <span class="do-rec-tag tone-${DO_PERIOD_FLOW_TONE[e.flow] || 'cool'}">${escHtml(flowLabel(e.flow))}</span>
-            <span class="do-rec-tag tone-${DO_PERIOD_CRAMP_TONE[e.cramps] || 'soft'}">痛经 ${escHtml(crampLabel(e.cramps))}</span>
-          </span>
-          <button class="do-del-btn" onclick="doDeletePeriod('${doSafeId(e.id)}', this)" title="删除这条月经记录">×</button>
-        </div>`).join('')}
+        ${recent.map(e => (e.type === 'end'
+          ? `<div class="do-sleep-row">
+              <span class="do-sleep-date">${doFmtMonthDay(e.ts)}</span>
+              <span class="do-tags" style="flex:1"><span class="do-rec-tag tone-soft">经期结束</span></span>
+              <button class="do-del-btn" onclick="doDeletePeriod('${doSafeId(e.id)}', this)" title="删掉这条结束标记">×</button>
+            </div>`
+          : `<div class="do-sleep-row">
+              <span class="do-sleep-date">${doFmtMonthDay(e.ts)}</span>
+              <span class="do-tags" style="flex:1">
+                <span class="do-rec-tag tone-${DO_PERIOD_FLOW_TONE[e.flow] || 'cool'}">${escHtml(flowLabel(e.flow))}</span>
+                <span class="do-rec-tag tone-${DO_PERIOD_CRAMP_TONE[e.cramps] || 'soft'}">痛经 ${escHtml(crampLabel(e.cramps))}</span>
+              </span>
+              <button class="do-del-btn" onclick="doDeletePeriod('${doSafeId(e.id)}', this)" title="删除这条月经记录">×</button>
+            </div>`)).join('')}
       </div>
     </div>`);
   }
@@ -8493,6 +8664,32 @@ async function doRecordPeriod() {
   } catch (e) {
     if (btn) { btn.textContent = '记录'; btn.disabled = false; }
     alert('记录失败：' + e.message);
+  }
+}
+
+// 「经期结束」：在选中的日期（默认今天）打一个结束标记，天数就定住不再往上涨。
+// 不需要二次确认 —— 记错了在「最近记录」里点 × 删掉这条标记就回到进行中。
+async function doEndPeriod() {
+  const dateEl = document.getElementById('doPeriodDate');
+  const btn = document.getElementById('doPeriodEndBtn');
+  const dateStr = dateEl ? dateEl.value : '';
+  if (!dateStr) { alert('请选择结束日期'); return; }
+  const ts = new Date(`${dateStr}T00:00:00+08:00`).getTime();
+  if (!Number.isFinite(ts)) { alert('日期格式不正确'); return; }
+  if (btn) { btn.disabled = true; btn.textContent = '...'; }
+  try {
+    const r = await fetch('/api/period', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ts, type: 'end' }),
+    });
+    const d = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(d.error || ('HTTP ' + r.status));
+    if (btn) btn.textContent = '已结束 ✓';
+    setTimeout(() => { if (btn) { btn.textContent = '结束'; btn.disabled = false; } doRefresh(); }, 900);
+  } catch (e) {
+    if (btn) { btn.textContent = '结束'; btn.disabled = false; }
+    alert('记录结束失败：' + e.message);
   }
 }
 

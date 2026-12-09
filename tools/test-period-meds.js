@@ -98,6 +98,33 @@ const exists = f => { try { return fs.existsSync(f); } catch { return false; } }
     else no('count 不对', `${periodBase} → ${p1.d.count}`);
     if (p1.d.latest && p1.d.ongoing) ok('最新记录 / ongoing 已算出', `第 ${p1.d.ongoing.day_index} 天`);
     else no('latest/ongoing 缺失');
+    if (p1.d.is_open === true) ok('未结束时 is_open=true（前端才露「结束」按钮）');
+    else no('is_open 应为 true', String(p1.d.is_open));
+
+    // ---------- 1b. 月经：结束标记 ----------
+    // 在同一个日期打结束标记（不用带 flow/cramps）
+    const ptEnd = await api('POST', '/api/period', { ts, type: 'end' });
+    if (ptEnd.status === 200 && ptEnd.d.entry && ptEnd.d.entry.type === 'end') {
+      created.push({ kind: 'period', id: ptEnd.d.entry.id });
+      ok('记录「经期结束」成功');
+    } else no('记录结束失败', `${ptEnd.status} ${JSON.stringify(ptEnd.d)}`);
+    const pe = await api('GET', '/api/period');
+    if (pe.d.ongoing === null && pe.d.is_open === false) ok('结束后不再是「进行中」', `本段共 ${pe.d.last_period && pe.d.last_period.duration_days} 天`);
+    else no('结束后仍显示进行中', JSON.stringify({ ongoing: pe.d.ongoing, is_open: pe.d.is_open }));
+    if (pe.d.last_period && Number.isFinite(pe.d.last_period.end_ts)) ok('last_period.end_ts 已进摘要');
+    else no('last_period.end_ts 缺失');
+    // 结束标记也在「最近记录」里，且带 type=end（前端要单独渲染成「经期结束」行）
+    if ((pe.d.recent || []).some(r => r.type === 'end')) ok('结束标记出现在最近记录里（可删）');
+    else no('最近记录里没有结束标记');
+    // 删掉结束标记 → 回到进行中（这是「点错了」的回退路径）
+    const unres = await api('POST', '/api/period/delete', { id: ptEnd.d.entry.id });
+    const pu = await api('GET', '/api/period');
+    if (unres.status === 200 && pu.d.is_open === true) {
+      // 只能按 id 摘掉这一条，不能 shift（created[0] 是日记录，不是结束标记）
+      const endIdx = created.findIndex(c => c.id === ptEnd.d.entry.id);
+      if (endIdx >= 0) created.splice(endIdx, 1);
+      ok('删掉结束标记后回到进行中');
+    } else no('删结束标记后没回到进行中', `status=${unres.status} is_open=${pu.d.is_open}`);
 
     // ---------- 2. 月经：删 ----------
     const del = await api('POST', '/api/period/delete', { id: created[0].id });
@@ -138,8 +165,11 @@ const exists = f => { try { return fs.existsSync(f); } catch { return false; } }
     const m2 = await api('GET', '/api/meds');
     if (m2.d.today_meds && m2.d.today_meds.items.some(x => x.id === med.d.entry.id)) ok('计入今日用药', `${m2.d.today_meds.count} 次`);
     else no('没进 today_meds');
-    if ((m2.d.frequent || []).some(f => f.title === '自检-布洛芬')) ok('进入常用药（快捷胶囊来源）');
-    else no('没进 frequent');
+    // 常用药只取近 30 天 Top4 —— 生产上早就有真实药名时，自检这条（只打卡 1 次）挤不进去，
+    // 所以这里只校验结构（这条断言以前硬要求自检药必须在榜上，生产上必然假红）
+    const fr = m2.d.frequent || [];
+    if (Array.isArray(fr) && fr.length <= 4 && fr.every(f => f.title && f.count >= 1)) ok('常用药列表结构正常（快捷胶囊来源）', `${fr.length} 个`);
+    else no('frequent 结构不对', JSON.stringify(fr));
 
     // ---------- 5. 清理 ----------
     console.log('\n[清理]');
